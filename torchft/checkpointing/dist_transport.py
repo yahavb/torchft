@@ -19,6 +19,7 @@ on the host.
 
 import logging
 import pickle
+import time
 from datetime import timedelta
 from typing import Any, Callable, cast, Optional, TypeVar
 
@@ -146,6 +147,7 @@ class DistTransport(CheckpointTransport[T]):
     def send_checkpoint(
         self, dst_ranks: list[int], step: int, state_dict: T, timeout: timedelta
     ) -> None:
+        start = time.perf_counter()
         with _timeit("preparing state_dict"):
             meta, tensors = _prepare_state_dict(state_dict, step, device=self._device)
             # Pending device writes (the optimizer step) must land before peers read.
@@ -174,10 +176,19 @@ class DistTransport(CheckpointTransport[T]):
                     failed.append(dst_rank)
             if failed:
                 raise RuntimeError(f"checkpoint read failed on ranks {failed}")
+        logger.info(
+            "DistTransport: sent step %d to %s: %d tensors, %d B in %.2f s",
+            step,
+            dst_ranks,
+            len(tensors),
+            sum(t.nbytes for t in tensors),
+            time.perf_counter() - start,
+        )
 
     def recv_checkpoint(
         self, src_rank: int, metadata: str, step: int, timeout: timedelta
     ) -> T:
+        start = time.perf_counter()
         state_dict = self._state_dict() if self._state_dict else {}
         dst_tensors: dict[KeyPath, object] = dict(tree_flatten_with_path(state_dict)[0])
 
@@ -266,6 +277,14 @@ class DistTransport(CheckpointTransport[T]):
             ack = torch.tensor([status], dtype=torch.int64, device=self._control_device)
             self._pg.send([ack], src_rank, tag=_TAG_ACK).wait(timeout)
 
+        logger.info(
+            "DistTransport: received step %d from %d: %d tensors, %d B in %.2f s",
+            step,
+            src_rank,
+            len(reads),
+            sum(view.size() for view, _ in reads),
+            time.perf_counter() - start,
+        )
         return tree_unflatten(values, meta.treespec)
 
     def shutdown(self, wait: bool = True) -> None:
